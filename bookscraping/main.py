@@ -4,6 +4,7 @@ import requests
 import sys
 from bs4 import BeautifulSoup
 from datetime import datetime
+from time import perf_counter
 from urllib.parse import urljoin
 
 logging.basicConfig(
@@ -22,12 +23,21 @@ CSV_HEADERS = ["title",
                "product_url"]
 
 def get_book_title(article):
-    title_anchor = article.find("h3").find("a")
-    return title_anchor.attrs.get("title")
+    try:
+        title_anchor = article.find("h3").find("a")
+        title = title_anchor.attrs.get("title")
+    except AttributeError:
+        title = ""
+    
+    return title
 
 def get_book_price(article):
     price_para = article.find("p", class_="price_color")
-    price_string = price_para.string[1:] if len(price_para.string) else price_para.string
+    try:
+        price_string = price_para.string[1:] if len(price_para.string) else price_para.string
+    except (AttributeError, TypeError):
+        price_string = ""
+    
     return price_string
 
 TO_INT_RATING = {
@@ -40,100 +50,130 @@ TO_INT_RATING = {
 
 def get_book_rating(article):
     rating_para = article.find("p", class_="star-rating")
-    para_classes = rating_para.attrs.get("class")
-    rating_string = para_classes[1].lower()
-    return TO_INT_RATING[rating_string]
+    try:
+        para_classes = rating_para.attrs.get("class")
+        rating_string = para_classes[1].lower()
+        rating = TO_INT_RATING[rating_string]
+    except (AttributeError, IndexError, KeyError):
+        rating = 0 # invalid value
+    
+    return rating
 
 def get_book_availability(article):
     availability_para = article.find("p", class_="instock availability")
-    for string in availability_para.stripped_strings:
-        if string:
-            return string
+    try:
+        availability = availability_para.get_text(strip=True)
+    except AttributeError:
+        availability = ""
+
+    return availability
 
 def get_book_url(current_url, article):
-    image_container = article.find("div", class_="image_container")
-    rel_url = image_container.find("a").attrs.get("href")
-    return urljoin(current_url, rel_url)
+    anchor = article.select_one("div.image_container a")
+    href = anchor.get("href") if anchor else None
+    url = urljoin(current_url, href) if href else ""
+    return url
 
 def get_book_category(book_soup):
-    active_li = book_soup.select("ul.breadcrumb > li.active")[0]
-    category_li = active_li.find_previous_sibling("li")
-    category_anchor = category_li.find("a")
-    return category_anchor.string
+    try:
+        active_li = book_soup.select("ul.breadcrumb > li.active")[0]
+        category_li = active_li.find_previous_sibling("li")
+        category_anchor = category_li.find("a")
+        category = category_anchor.string
+    except (IndexError, AttributeError):
+        category = ""
+
+    return category
 
 def get_book_description(book_soup):
-    subheader = book_soup.find("div", id="product_description")
+    try:
+        subheader = book_soup.find("div", id="product_description")
+        product_description = subheader.find_next_sibling("p")
+        description = product_description.get_text(strip=True)
+    except AttributeError:
+        description = ""
 
-    if not subheader:
-        return ""
-    
-    product_description = subheader.find_next_sibling("p")
+    return description
 
-    return product_description.get_text(strip=True) if product_description else ""
-
-num_of_books = 0
-
-def scrape_books(url, csv_writer):
-    global num_of_books
-
-    session = requests.Session()
+def scrape_books(url, csv_writer) -> tuple[int, int]:
+    successes, fails = 0, 0
+    visited_urls = set()
+    visited_books = set()
     current_url = url
 
-    while current_url:
-        logging.info("Starting to scrape: %s", current_url)
-        response = session.get(current_url, timeout=15)
-        response.raise_for_status()
-
-        soup = BeautifulSoup(response.content, "html.parser")
-        articles = soup("article", class_="product_pod")
-        for article in articles:
-            book_url = get_book_url(current_url, article)
-            book_details = {
-                "title": get_book_title(article), 
-                "price": get_book_price(article), 
-                "rating": get_book_rating(article), 
-                "availability": get_book_availability(article), 
-                "category": "", 
-                "product_description": "", 
-                "product_url": book_url
-            }
+    with requests.Session() as session:
+        while current_url and current_url not in visited_urls:
+            logging.info("Starting to scrape: %s", current_url)
+            
+            start = perf_counter()
             try:
-                response = session.get(book_url)
+                response = session.get(current_url, timeout=15)
                 response.raise_for_status()
-                book_soup = BeautifulSoup(response.content, "html.parser")
-                book_details.update({
-                    "category": get_book_category(book_soup), 
-                    "product_description": get_book_description(book_soup), 
-                })
-            except KeyboardInterrupt:
-                return
-            except:
-                logging.error("Failed to get book page: %s", book_url)
+            except requests.RequestException as e:
+                logging.warning("Failed to fetch %s: %s", current_url, e)
+                raise
 
-            csv_writer.writerow(book_details)
-            num_of_books += 1
+            soup = BeautifulSoup(response.content, "html.parser")
+            articles = soup("article", class_="product_pod")
+            for article in articles:
+                book_url = get_book_url(current_url, article)
+                if not book_url or book_url in visited_books:
+                    continue
+                
+                book_details = {
+                    "title": get_book_title(article), 
+                    "price": get_book_price(article), 
+                    "rating": get_book_rating(article), 
+                    "availability": get_book_availability(article), 
+                    "category": "", 
+                    "product_description": "", 
+                    "product_url": book_url
+                }
+                try:
+                    response = session.get(book_url, timeout=15)
+                    response.raise_for_status()
+                    book_soup = BeautifulSoup(response.content, "html.parser")
+                    book_details.update({
+                        "category": get_book_category(book_soup), 
+                        "product_description": get_book_description(book_soup), 
+                    })
+                    successes += 1
+                except requests.RequestException:
+                    fails += 1
+                    logging.error("Failed to get book page: %s", book_url)
 
-        next_page = soup.find("li", class_="next")
-        if next_page:
-            next_page_url = next_page.find("a").attrs.get("href")
-            current_url = urljoin(current_url, next_page_url)
-        else:
-            current_url = None
+                visited_books.add(book_url)
+                csv_writer.writerow(book_details)
+            
+            elapsed = perf_counter() - start
+            logging.info("Execution time: %.2f seconds", elapsed)
+            
+            visited_urls.add(current_url)
+            next_page = soup.select_one("li.next a")
+            href = next_page.get("href") if next_page else None
+            current_url = urljoin(current_url, href) if href else None
+    
+    return successes, fails
 
 def main():
-    global num_of_books
-
     try:
         timestamp = datetime.now().strftime("%Y_%m_%d_%H_%M_%S")
-        with open(f"outputs/books_{timestamp}.csv", "w", encoding='utf-8') as csv_file:
+        start = perf_counter()
+        with open(f"outputs/books_{timestamp}.csv", "w", newline="", encoding='utf-8') as csv_file:
             csv_writer = csv.DictWriter(csv_file, fieldnames=CSV_HEADERS)
             csv_writer.writeheader()
-            scrape_books(URL, csv_writer)
-    except:
-        logging.exception("Failed to scrape all books.")
+            successful, failed = scrape_books(URL, csv_writer)
+        elapsed = perf_counter() - start
+    except requests.RequestException:
+        logging.exception("HTTP Request Error.")
+        return 1
+    except OSError:
+        logging.exception("Output File Error.")
         return 1
 
-    logging.info("Total books collected: %s", num_of_books)
+    logging.info("Total books collected successfully: %d", successful)
+    logging.info("Total books failed to collect: %d", failed)
+    logging.info("Total execution time: %.2f seconds", elapsed)
     return 0
 
 if __name__ == "__main__":
