@@ -73,54 +73,59 @@ def get_book_description(book_soup):
 
 num_of_books = 0
 
-def scrape_books(current_url, csv_writer):
+def scrape_books(url, csv_writer):
     global num_of_books
 
-    logging.info("Starting to scrape: %s", current_url)
+    session = requests.Session()
+    current_url = url
 
-    response = requests.get(current_url, timeout=15)
-    response.raise_for_status()
+    while current_url:
+        logging.info("Starting to scrape: %s", current_url)
+        response = session.get(current_url, timeout=15)
+        response.raise_for_status()
 
-    soup = BeautifulSoup(response.content, "html.parser")
-    articles = soup("article", class_="product_pod")
-    for article in articles:
-        book_url = get_book_url(current_url, article)
-        book_details = {
-            "title": get_book_title(article), 
-            "price": get_book_price(article), 
-            "rating": get_book_rating(article), 
-            "availability": get_book_availability(article), 
-            "category": "", 
-            "product_description": "", 
-            "product_url": book_url
-        }
-        try:
-            response = requests.get(book_url)
-            response.raise_for_status()
-            book_soup = BeautifulSoup(response.content, "html.parser")
-            book_details.update({
-                "category": get_book_category(book_soup), 
-                "product_description": get_book_description(book_soup), 
-            })
-        except KeyboardInterrupt:
-            return
-        except:
-            logging.error("Failed to get book page: %s", book_url)
+        soup = BeautifulSoup(response.content, "html.parser")
+        articles = soup("article", class_="product_pod")
+        for article in articles:
+            book_url = get_book_url(current_url, article)
+            book_details = {
+                "title": get_book_title(article), 
+                "price": get_book_price(article), 
+                "rating": get_book_rating(article), 
+                "availability": get_book_availability(article), 
+                "category": "", 
+                "product_description": "", 
+                "product_url": book_url
+            }
+            try:
+                response = session.get(book_url)
+                response.raise_for_status()
+                book_soup = BeautifulSoup(response.content, "html.parser")
+                book_details.update({
+                    "category": get_book_category(book_soup), 
+                    "product_description": get_book_description(book_soup), 
+                })
+            except KeyboardInterrupt:
+                return
+            except:
+                logging.error("Failed to get book page: %s", book_url)
 
-        csv_writer.writerow(book_details)
-        num_of_books += 1
+            csv_writer.writerow(book_details)
+            num_of_books += 1
 
-    next_page = soup.find("li", class_="next")
-    if next_page:
-        next_page_url = next_page.find("a").attrs.get("href")
-        scrape_books(urljoin(current_url, next_page_url), csv_writer)
+        next_page = soup.find("li", class_="next")
+        if next_page:
+            next_page_url = next_page.find("a").attrs.get("href")
+            current_url = urljoin(current_url, next_page_url)
+        else:
+            current_url = None
 
 def main():
     global num_of_books
 
     try:
         timestamp = datetime.now().strftime("%Y_%m_%d_%H_%M_%S")
-        with open(f"books_{timestamp}.csv", "w", encoding='utf-8') as csv_file:
+        with open(f"outputs/books_{timestamp}.csv", "w", encoding='utf-8') as csv_file:
             csv_writer = csv.DictWriter(csv_file, fieldnames=CSV_HEADERS)
             csv_writer.writeheader()
             scrape_books(URL, csv_writer)
